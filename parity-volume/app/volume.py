@@ -61,6 +61,10 @@ class Volume:
             if self.db.disk_state(i) == "online":
                 storage.ensure_disk_layout(root)
         self._purge_unconfirmed_uploads()
+        # Finish any block reclamation interrupted by a crash.  Snapshot rows
+        # are only committed atomically, so a half-written snapshot never
+        # becomes visible; unreferenced tombstones can be swept safely.
+        self._reclaim_tombstones()
         job = self.db.running_rebuild_job()
         if job is not None:
             self._spawn_rebuild(job["disk_index"], resume=True)
@@ -112,6 +116,7 @@ class Volume:
             "rebuild": job,
             "chunk_size": self.chunk_size,
             "files": len(self.db.list_files()),
+            "snapshots": len(self.db.list_snapshots()),
         }
 
     def take_disk_offline(self, disk_index: int) -> None:
@@ -275,6 +280,31 @@ class Volume:
             logger.info("purging unconfirmed upload %s", meta["id"])
             self._discard_file(meta["id"])
 
+    def _reclaim_tombstones(self) -> int:
+        """Physically drop deleted files that no snapshot references.
+
+        Called at startup and after each snapshot deletion.  A file is only
+        removed once its last reference is gone, so a snapshot can never end
+        up with missing stripes.  Reclaiming is restart-safe: if a crash
+        happens midway the remaining rows are simply swept on the next run.
+
+        Runs under the metadata lock so an in-flight download or rebuild can
+        never observe a half-reclaimed file.
+        """
+        with self.db.lock:
+            return self._reclaim_tombstones_locked()
+
+    def _reclaim_tombstones_locked(self) -> int:
+        """Body of :meth:`_reclaim_tombstones`; caller must hold the lock."""
+        reclaimed = 0
+        for file_id in self.db.tombstoned_unreferenced():
+            if self.db.file_refcount(file_id) != 0:
+                continue
+            logger.info("reclaiming unreferenced deleted file %s", file_id)
+            self._discard_file(file_id)
+            reclaimed += 1
+        return reclaimed
+
     # ------------------------------------------------------------------ #
     # Download
     # ------------------------------------------------------------------ #
@@ -282,30 +312,62 @@ class Volume:
         return self.db.list_files()
 
     def delete_file(self, file_id: str) -> bool:
-        """Delete a file and all of its blocks. Returns False if unknown."""
-        if self.db.get_file(file_id) is None:
-            return False
-        self._discard_file(file_id)
+        """Delete a file. Returns False if unknown.
+
+        The file disappears from the live listing immediately, but its blocks
+        stay on disk while any snapshot still references them.  Only when the
+        last reference is gone are the metadata rows and block files removed.
+        """
+        with self.db.lock:
+            meta = self.db.get_file(file_id)
+            if (meta is None or meta["status"] != "confirmed"
+                    or meta.get("deleted_at") is not None):
+                return False
+            # Tombstoning is atomic: conceptually the file and every snapshot
+            # either both exist or neither does.  Block bytes are reclaimed
+            # either now (no snapshot pins them) or later, when the final
+            # snapshot is deleted / the service restarts and sweeps.
+            self.db.tombstone_file(file_id)
+            # Reclaim in the same critical section as the tombstone and the
+            # reference check, so no snapshot can be created between them.
+            self._reclaim_tombstones_locked()
         return True
 
     def open_file_stripes(self, file_id: str) -> tuple[dict[str, Any], BinaryIO]:
-        meta = self.db.get_file(file_id)
-        if meta is None or meta["status"] != "confirmed":
-            raise FileNotFoundError(file_id)
-        stripes = self.db.get_stripes(file_id)
-        if len(stripes) != meta["stripe_count"]:
-            raise UnrecoverableError(
-                f"metadata incomplete for {file_id}: "
-                f"{len(stripes)}/{meta['stripe_count']} stripes"
-            )
+        # Re-check visibility under the lock: a concurrent delete may have
+        # tombstoned and reclaimed the file between lookup and read.
+        with self.db.lock:
+            meta = self.db.get_file(file_id)
+            if (meta is None or meta["status"] != "confirmed"
+                    or meta.get("deleted_at") is not None):
+                raise FileNotFoundError(file_id)
+            return self._open_confirmed(meta)
+
+    def _open_confirmed(self, meta: dict[str, Any]) -> tuple[dict[str, Any], BinaryIO]:
+        """Read a confirmed file's bytes from its stripes.
+
+        Shared by live downloads and snapshot downloads.  The caller decides
+        visibility; this routine only reconstructs content from the metadata
+        and block files.  The whole reconstruction runs under the metadata
+        lock so a concurrent delete/reclaim cannot remove a block file
+        halfway through.
+        """
+        file_id = meta["id"]
         from tempfile import SpooledTemporaryFile
 
-        out = SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b")
-        written = 0
-        for stripe in stripes:
-            data = self._read_stripe_data(file_id, stripe)
-            out.write(data[:stripe["length"]])
-            written += stripe["length"]
+        with self.db.lock:
+            stripes = self.db.get_stripes(file_id)
+            if len(stripes) != meta["stripe_count"]:
+                raise UnrecoverableError(
+                    f"metadata incomplete for {file_id}: "
+                    f"{len(stripes)}/{meta['stripe_count']} stripes"
+                )
+            out = SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b")
+            written = 0
+            for stripe in stripes:
+                data = self._read_stripe_data(file_id, stripe)
+                out.write(data[:stripe["length"]])
+                written += stripe["length"]
         if written != meta["size"]:
             out.close()
             raise UnrecoverableError(
@@ -361,6 +423,75 @@ class Volume:
         return available["d0"]
 
     # ------------------------------------------------------------------ #
+    # Snapshots (read-only, reference-pinned history)
+    # ------------------------------------------------------------------ #
+    def create_snapshot(self, name: str | None = None) -> dict[str, Any]:
+        """Pin every confirmed file and its content as of this instant.
+
+        Capture is a single transaction, so any number of concurrent uploads
+        or deletes are observed either fully before or fully after it.  An
+        unconfirmed upload can never be included.
+        """
+        snapshot_id = uuid.uuid4().hex
+        if not name or not name.strip():
+            name = time.strftime("snapshot-%Y%m%d-%H%M%S")
+        name = name.strip()[:200]
+        # One lock-guarded transaction captures the confirmed set and inserts
+        # the snapshot rows together: a concurrent delete/reclaim can never
+        # interleave between "which files exist" and "which files are pinned".
+        with self.db.lock:
+            meta = self.db.create_snapshot(snapshot_id, name)
+        logger.info("created snapshot %s (%d files)", snapshot_id,
+                    meta["file_count"])
+        return meta
+
+    def list_snapshots(self) -> list[dict[str, Any]]:
+        return self.db.list_snapshots()
+
+    def get_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
+        return self.db.get_snapshot(snapshot_id)
+
+    def snapshot_items(self, snapshot_id: str) -> list[dict[str, Any]] | None:
+        if self.db.get_snapshot(snapshot_id) is None:
+            return None
+        return self.db.snapshot_items(snapshot_id)
+
+    def open_snapshot_file(self, snapshot_id: str,
+                           file_id: str) -> tuple[dict[str, Any], BinaryIO]:
+        """Read one file as stored in a snapshot, independent of live state.
+
+        This works even after the live file was deleted or a new file with
+        the same name was uploaded, because the snapshot's copy of the
+        metadata and the pinned blocks are what get used.
+        """
+        item = self.db.get_snapshot_item(snapshot_id, file_id)
+        if item is None:
+            raise FileNotFoundError(file_id)
+        with self.db.lock:
+            # A concurrent "delete snapshot" could have reclaimed the file
+            # between the item lookup and the lock; re-check under the lock.
+            item = self.db.get_snapshot_item(snapshot_id, file_id)
+            if item is None or self.db.get_file(file_id) is None:
+                raise FileNotFoundError(file_id)
+            meta = dict(item)
+            meta["id"] = meta["file_id"]
+            return self._open_confirmed(meta)
+
+    def delete_snapshot(self, snapshot_id: str) -> bool:
+        """Drop a snapshot and reclaim blocks no other snapshot references."""
+        with self.db.lock:
+            freed = self.db.delete_snapshot(snapshot_id)
+            if freed is None:
+                return False
+            # Reclaim under the same lock so the "last reference is gone"
+            # check and the physical block removal form one critical section
+            # with respect to concurrent snapshot creation/download.
+            self._reclaim_tombstones_locked()
+        logger.info("deleted snapshot %s; reclaimed %d file(s)",
+                    snapshot_id, len(freed))
+        return True
+
+    # ------------------------------------------------------------------ #
     # Rebuild
     # ------------------------------------------------------------------ #
     def _rebuild_worker(self, disk_index: int) -> None:
@@ -385,7 +516,8 @@ class Volume:
                     self.db.rebuild_progress(job_id, done, bytes_done)
             self.db.rebuild_progress(job_id, done, bytes_done)
             # Re-scan: stripes created by uploads interleaved with the rebuild
-            # must all have a block on the new disk before we declare success.
+            # -- and stripes held only by snapshots -- must all have a block
+            # on the new disk before we declare success.
             remaining = self._stripes_missing_on_disk(disk_index)
             if remaining:
                 raise UnrecoverableError(
@@ -416,54 +548,70 @@ class Volume:
         role_on_disk = next(
             role for role, disk in disk_of_role.items() if disk == disk_index
         )
-        survivors: dict[str, bytes] = {}
-        for role, other_disk in disk_of_role.items():
-            if role == role_on_disk:
-                continue
-            block = self.db.get_block(file_id, idx, role)
-            if block is None or self.db.disk_state(other_disk) != "online":
-                raise UnrecoverableError(
-                    f"cannot rebuild stripe {file_id}/{idx}: disk{other_disk} "
-                    f"for role {role} is unavailable"
-                )
-            if not storage.block_exists(self.roots[other_disk], block["relpath"]):
-                raise UnrecoverableError(
-                    f"block file missing on disk{other_disk} for "
-                    f"stripe {file_id}/{idx}"
-                )
-            survivors[role] = storage.read_block(self.roots[other_disk],
-                                                 block["relpath"])
-        rebuilt = coding.rebuild_missing(role_on_disk, survivors)
-        relpath = storage.block_relpath(file_id, idx, role_on_disk)
-        # The replacement disk was marked rebuilding; it is writable here.
-        storage.write_block(self.roots[disk_index], relpath, rebuilt)
-        block = self.db.get_block(file_id, idx, role_on_disk)
-        if block is None:
-            self.db.insert_block({
-                "file_id": file_id,
-                "stripe_index": idx,
-                "role": role_on_disk,
-                "disk_index": disk_index,
-                "relpath": relpath,
-            })
+        # Hold the metadata lock while reading survivors and writing the
+        # replacement block.  This makes the stripe's rows and bytes appear
+        # atomic with respect to snapshot deletion / block reclamation: a
+        # concurrent cleanup either happens entirely before (the stripe is
+        # gone from the DB and we skip it) or entirely after.
+        with self.db.lock:
+            if self.db.get_stripe(file_id, idx) is None:
+                return  # file was reclaimed after this batch was listed
+            survivors: dict[str, bytes] = {}
+            for role, other_disk in disk_of_role.items():
+                if role == role_on_disk:
+                    continue
+                block = self.db.get_block(file_id, idx, role)
+                if block is None or self.db.disk_state(other_disk) != "online":
+                    raise UnrecoverableError(
+                        f"cannot rebuild stripe {file_id}/{idx}: disk{other_disk} "
+                        f"for role {role} is unavailable"
+                    )
+                if not storage.block_exists(self.roots[other_disk],
+                                            block["relpath"]):
+                    raise UnrecoverableError(
+                        f"block file missing on disk{other_disk} for "
+                        f"stripe {file_id}/{idx}"
+                    )
+                survivors[role] = storage.read_block(self.roots[other_disk],
+                                                     block["relpath"])
+            rebuilt = coding.rebuild_missing(role_on_disk, survivors)
+            relpath = storage.block_relpath(file_id, idx, role_on_disk)
+            # The replacement disk was marked rebuilding; it is writable here.
+            storage.write_block(self.roots[disk_index], relpath, rebuilt)
+            block = self.db.get_block(file_id, idx, role_on_disk)
+            if block is None:
+                self.db.insert_block({
+                    "file_id": file_id,
+                    "stripe_index": idx,
+                    "role": role_on_disk,
+                    "disk_index": disk_index,
+                    "relpath": relpath,
+                })
+            # Otherwise the pre-swap row stays valid: relpaths are derived
+            # from (file_id, stripe_index, role) and the fresh file was
+            # written to exactly that path on the replacement disk.
 
     def _stripes_missing_on_disk(self, disk_index: int) -> list[dict[str, Any]]:
-        missing: list[dict[str, Any]] = []
-        for stripe in self.db.healthy_stripes_on_disk(disk_index):
-            role_on_disk = next(
-                role for role, disk in (
-                    ("d0", stripe["d0_disk"]),
-                    ("d1", stripe["d1_disk"]),
-                    ("p", stripe["p_disk"]),
-                ) if disk == disk_index
-            )
-            block = self.db.get_block(stripe["file_id"],
-                                      stripe["stripe_index"], role_on_disk)
-            if block is None or not storage.block_exists(
-                self.roots[disk_index], block["relpath"]
-            ):
-                missing.append(stripe)
-        return missing
+        """Healthy stripes (live or snapshot-pinned) lacking a block on disk."""
+        return [
+            stripe for stripe in self.db.healthy_stripes_on_disk(disk_index)
+            if not self._stripe_block_present(disk_index, stripe)
+        ]
+
+    def _stripe_block_present(self, disk_index: int,
+                              stripe: dict[str, Any]) -> bool:
+        role_on_disk = next(
+            role for role, disk in (
+                ("d0", stripe["d0_disk"]),
+                ("d1", stripe["d1_disk"]),
+                ("p", stripe["p_disk"]),
+            ) if disk == disk_index
+        )
+        block = self.db.get_block(stripe["file_id"],
+                                  stripe["stripe_index"], role_on_disk)
+        return block is not None and storage.block_exists(
+            self.roots[disk_index], block["relpath"]
+        )
 
     # ------------------------------------------------------------------ #
     def _check_disk_index(self, disk_index: int) -> None:

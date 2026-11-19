@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS files (
     sha256       TEXT,
     status       TEXT NOT NULL CHECK (status IN ('uploading', 'confirmed')),
     created_at   REAL NOT NULL,
-    confirmed_at REAL
+    confirmed_at REAL,
+    deleted_at   REAL
 );
 
 CREATE TABLE IF NOT EXISTS stripes (
@@ -68,6 +69,34 @@ CREATE TABLE IF NOT EXISTS rebuild_jobs (
     started_at    REAL NOT NULL,
     finished_at   REAL
 );
+
+-- A snapshot pins the set of files confirmed at creation time.  Rows in
+-- snapshot_items keep their own copy of the file metadata (name/size/hash)
+-- so browsing a snapshot never needs the mutable files row to still exist.
+CREATE TABLE IF NOT EXISTS snapshots (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    created_at  REAL NOT NULL,
+    file_count  INTEGER NOT NULL,
+    total_bytes INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS snapshot_items (
+    snapshot_id  TEXT NOT NULL,
+    file_id      TEXT NOT NULL,
+    name         TEXT NOT NULL,
+    size         INTEGER NOT NULL,
+    chunk_size   INTEGER NOT NULL,
+    stripe_count INTEGER NOT NULL,
+    sha256       TEXT,
+    created_at   REAL NOT NULL,
+    confirmed_at REAL,
+    PRIMARY KEY (snapshot_id, file_id),
+    FOREIGN KEY (snapshot_id) REFERENCES snapshots(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_snapshot_items_file
+    ON snapshot_items(file_id);
 """
 
 
@@ -85,6 +114,7 @@ class Database:
         self.conn.execute("PRAGMA foreign_keys=ON")
         with self._lock, self.conn:
             self.conn.executescript(SCHEMA)
+            self._migrate()
             now = time.time()
             for i in range(3):
                 self.conn.execute(
@@ -94,6 +124,15 @@ class Database:
                 )
         # True only when this process created the database file itself.
         self.is_fresh = not existed
+
+    def _migrate(self) -> None:
+        """Bring databases created by older releases up to the current schema."""
+        columns = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(files)").fetchall()
+        }
+        if "deleted_at" not in columns:
+            self.conn.execute("ALTER TABLE files ADD COLUMN deleted_at REAL")
 
     @property
     def lock(self) -> threading.RLock:
@@ -165,7 +204,7 @@ class Database:
     def list_files(self, only_confirmed: bool = True) -> list[dict[str, Any]]:
         sql = "SELECT * FROM files"
         if only_confirmed:
-            sql += " WHERE status='confirmed'"
+            sql += " WHERE status='confirmed' AND deleted_at IS NULL"
         sql += " ORDER BY created_at DESC"
         with self._lock:
             rows = self.conn.execute(sql).fetchall()
@@ -178,11 +217,155 @@ class Database:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def tombstone_file(self, file_id: str) -> None:
+        """Hide a file from the live listing but keep its blocks/metadata.
+
+        Rows are only physically removed once no snapshot references them.
+        """
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE files SET deleted_at=? WHERE id=?",
+                (time.time(), file_id),
+            )
+
     def delete_file_rows(self, file_id: str) -> None:
+        """Permanently remove all metadata rows for a file."""
         with self._lock, self.conn:
             self.conn.execute("DELETE FROM blocks WHERE file_id=?", (file_id,))
             self.conn.execute("DELETE FROM stripes WHERE file_id=?", (file_id,))
             self.conn.execute("DELETE FROM files WHERE id=?", (file_id,))
+
+    def file_refcount(self, file_id: str) -> int:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS c FROM snapshot_items WHERE file_id=?",
+                (file_id,),
+            ).fetchone()
+        return int(row["c"])
+
+    def tombstoned_unreferenced(self) -> list[str]:
+        """Deleted files whose blocks are no longer pinned by any snapshot."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT f.id FROM files f WHERE f.deleted_at IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM snapshot_items s "
+                "                WHERE s.file_id = f.id)"
+            ).fetchall()
+        return [r["id"] for r in rows]
+
+    # -- snapshots -------------------------------------------------------
+    def create_snapshot(self, snapshot_id: str, name: str) -> dict[str, Any]:
+        """Atomically pin every file confirmed at this instant.
+
+        The whole capture runs in one guarded transaction, so an upload that
+        is being confirmed concurrently is either completely in the snapshot
+        or completely absent; a file confirmed after this transaction commits
+        is not included.
+
+        The snapshot references the existing file/stripe/block rows.  Those
+        rows are never removed while a snapshot item references them, so the
+        original bytes stay readable after the live file is deleted.
+        Returns the new snapshot metadata.
+        """
+        now = time.time()
+        with self._lock, self.conn:
+            # Only fully committed, fully striated files are eligible.  The
+            # sub-selects run inside the same transaction, so a file being
+            # confirmed concurrently is either complete and included or not
+            # yet confirmed and excluded.  A confirmed but incomplete file
+            # (corrupt metadata) is excluded rather than surfaced as a
+            # snapshot that could not be downloaded.
+            rows = self.conn.execute(
+                "SELECT f.* FROM files f WHERE f.status='confirmed' "
+                "AND f.deleted_at IS NULL "
+                "AND (SELECT COUNT(*) FROM stripes st WHERE st.file_id = f.id "
+                "     AND st.healthy=1) = f.stripe_count "
+                "AND (SELECT COUNT(*) FROM blocks b WHERE b.file_id = f.id) "
+                "    = 3 * f.stripe_count "
+                "ORDER BY f.created_at, f.id"
+            ).fetchall()
+            files = [dict(r) for r in rows]
+            total = sum(f["size"] for f in files)
+            self.conn.execute(
+                "INSERT INTO snapshots(id, name, created_at, file_count, total_bytes) "
+                "VALUES (?,?,?,?,?)",
+                (snapshot_id, name, now, len(files), total),
+            )
+            for f in files:
+                self.conn.execute(
+                    "INSERT INTO snapshot_items(snapshot_id, file_id, name, size, "
+                    "chunk_size, stripe_count, sha256, created_at, confirmed_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (
+                        snapshot_id,
+                        f["id"],
+                        f["name"],
+                        f["size"],
+                        f["chunk_size"],
+                        f["stripe_count"],
+                        f["sha256"],
+                        f["created_at"],
+                        f["confirmed_at"],
+                    ),
+                )
+        return self.get_snapshot(snapshot_id)  # type: ignore[return-value]
+
+    def get_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM snapshots WHERE id=?", (snapshot_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_snapshots(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM snapshots ORDER BY created_at DESC, id"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def snapshot_items(self, snapshot_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM snapshot_items WHERE snapshot_id=? "
+                "ORDER BY name, file_id",
+                (snapshot_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_snapshot_item(self, snapshot_id: str,
+                          file_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM snapshot_items WHERE snapshot_id=? AND file_id=?",
+                (snapshot_id, file_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_snapshot(self, snapshot_id: str) -> list[str] | None:
+        """Delete a snapshot atomically; return files now free to reclaim.
+
+        Returns ``None`` if the snapshot does not exist.  Items are removed
+        before the snapshot row to satisfy the foreign key.
+        """
+        with self._lock, self.conn:
+            exists = self.conn.execute(
+                "SELECT 1 FROM snapshots WHERE id=?", (snapshot_id,)
+            ).fetchone()
+            if exists is None:
+                return None
+            self.conn.execute(
+                "DELETE FROM snapshot_items WHERE snapshot_id=?", (snapshot_id,)
+            )
+            self.conn.execute(
+                "DELETE FROM snapshots WHERE id=?", (snapshot_id,)
+            )
+            rows = self.conn.execute(
+                "SELECT f.id FROM files f WHERE f.deleted_at IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM snapshot_items s "
+                "                WHERE s.file_id = f.id)"
+            ).fetchall()
+        return [r["id"] for r in rows]
 
     # -- stripes & blocks ------------------------------------------------
     def insert_stripe(self, stripe: dict[str, Any], healthy: bool) -> None:
@@ -256,11 +439,20 @@ class Database:
         return dict(row) if row else None
 
     def healthy_stripes_on_disk(self, disk_index: int) -> list[dict[str, Any]]:
-        """All healthy stripes that place a block on ``disk_index``."""
+        """All healthy stripes that place a block on ``disk_index``.
+
+        Stripes whose file has been deleted and is no longer pinned by any
+        snapshot are excluded: their blocks may be physically reclaimed at
+        any time, and a rebuild has no reason to reproduce them.
+        """
         with self._lock:
             rows = self.conn.execute(
-                "SELECT * FROM stripes WHERE healthy=1 AND "
-                "(d0_disk=? OR d1_disk=? OR p_disk=?) ORDER BY file_id, stripe_index",
+                "SELECT s.* FROM stripes s JOIN files f ON f.id = s.file_id "
+                "WHERE s.healthy=1 AND "
+                "(s.d0_disk=? OR s.d1_disk=? OR s.p_disk=?) "
+                "AND NOT (f.deleted_at IS NOT NULL AND NOT EXISTS ("
+                "  SELECT 1 FROM snapshot_items si WHERE si.file_id = f.id)) "
+                "ORDER BY s.file_id, s.stripe_index",
                 (disk_index, disk_index, disk_index),
             ).fetchall()
         return [dict(r) for r in rows]
@@ -268,8 +460,12 @@ class Database:
     def count_healthy_stripes_on_disk(self, disk_index: int) -> int:
         with self._lock:
             row = self.conn.execute(
-                "SELECT COUNT(*) AS c FROM stripes WHERE healthy=1 AND "
-                "(d0_disk=? OR d1_disk=? OR p_disk=?)",
+                "SELECT COUNT(*) AS c FROM stripes s "
+                "JOIN files f ON f.id = s.file_id "
+                "WHERE s.healthy=1 AND "
+                "(s.d0_disk=? OR s.d1_disk=? OR s.p_disk=?) "
+                "AND NOT (f.deleted_at IS NOT NULL AND NOT EXISTS ("
+                "  SELECT 1 FROM snapshot_items si WHERE si.file_id = f.id))",
                 (disk_index, disk_index, disk_index),
             ).fetchone()
         return row["c"]

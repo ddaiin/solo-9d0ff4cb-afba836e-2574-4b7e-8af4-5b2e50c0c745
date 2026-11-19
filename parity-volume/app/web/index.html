@@ -109,6 +109,29 @@
       <div id="files-empty" class="muted">暂无已确认文件</div>
     </section>
   </div>
+
+  <section class="panel">
+    <h2>只读快照</h2>
+    <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
+      <input id="snap-name" placeholder="快照名称（可留空）"
+        style="flex:1;min-width:200px;background:#0b1220;border:1px solid var(--line);
+        color:var(--text);border-radius:7px;padding:7px 12px;font-size:13px">
+      <button class="primary" id="snap-create">创建快照</button>
+    </div>
+    <div class="muted" style="margin-bottom:10px">
+      快照固定创建时全部已确认文件的内容；之后删除文件或上传同名文件，旧快照仍可下载。
+    </div>
+    <div id="snapshots"></div>
+    <div id="snapshots-empty" class="muted">暂无快照</div>
+    <div id="snap-detail" style="display:none;margin-top:14px">
+      <h3 id="snap-detail-title" style="font-size:14px;margin:0 0 8px"></h3>
+      <table>
+        <thead><tr><th>文件名</th><th>大小</th><th>操作</th></tr></thead>
+        <tbody id="snap-files"></tbody>
+      </table>
+      <div id="snap-files-empty" class="muted">该快照没有文件</div>
+    </div>
+  </section>
 </main>
 <div id="toast"></div>
 
@@ -220,7 +243,101 @@ async function refresh() {
       } catch (e) { toast(e.message, false); }
     };
   });
+
+  await refreshSnapshots();
 }
+
+// ---- snapshots -------------------------------------------------------
+let openSnapshot = null;
+
+function fmtTime(ts) {
+  if (!ts) return "-";
+  return new Date(ts * 1000).toLocaleString();
+}
+
+async function refreshSnapshots() {
+  const {snapshots} = await api("/api/snapshots");
+  const box = $("#snapshots");
+  box.innerHTML = "";
+  $("#snapshots-empty").style.display = snapshots.length ? "none" : "block";
+  for (const s of snapshots) {
+    const row = document.createElement("div");
+    row.className = "disk";
+    row.innerHTML = `
+      <div>
+        <div class="name">${escapeHtml(s.name)}
+          <span class="badge online">${s.file_count} 个文件</span>
+        </div>
+        <div class="path mono">${escapeHtml(s.id)} · ${fmtTime(s.created_at)}
+          · ${fmtSize(s.total_bytes)}</div>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button data-browse="${s.id}" data-name="${escapeHtml(s.name)}">浏览</button>
+        <button class="danger" data-snap-del="${s.id}"
+          data-name="${escapeHtml(s.name)}">删除快照</button>
+      </div>`;
+    box.appendChild(row);
+  }
+  document.querySelectorAll("[data-browse]").forEach((btn) => {
+    btn.onclick = () => showSnapshot(btn.dataset.browse, btn.dataset.name);
+  });
+  document.querySelectorAll("[data-snap-del]").forEach((btn) => {
+    btn.onclick = async () => {
+      if (!confirm(`确认删除快照 ${btn.dataset.name}？其中的文件副本将不可再取回。`)) return;
+      try {
+        await api(`/api/snapshots/${btn.dataset.snapDel}`, {method: "DELETE"});
+        if (openSnapshot === btn.dataset.snapDel) closeSnapshot();
+        toast("快照已删除");
+        await refreshSnapshots();
+      } catch (e) { toast(e.message, false); }
+    };
+  });
+}
+
+async function showSnapshot(id, name) {
+  const body = await api(`/api/snapshots/${id}`);
+  openSnapshot = id;
+  $("#snap-detail").style.display = "block";
+  $("#snap-detail-title").textContent =
+    `快照「${body.snapshot.name}」— ${fmtTime(body.snapshot.created_at)}`;
+  const tbody = $("#snap-files");
+  tbody.innerHTML = "";
+  $("#snap-files-empty").style.display = body.files.length ? "none" : "block";
+  for (const f of body.files) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td>${escapeHtml(f.name)}<div class="muted mono">${f.file_id}</div></td>
+      <td>${fmtSize(f.size)}</td>
+      <td><a href="/api/snapshots/${id}/files/${f.file_id}">下载</a></td>`;
+    tbody.appendChild(tr);
+  }
+  $("#snap-detail").scrollIntoView({behavior: "smooth", block: "nearest"});
+}
+
+function closeSnapshot() {
+  openSnapshot = null;
+  $("#snap-detail").style.display = "none";
+}
+
+$("#snap-create").onclick = async () => {
+  const btn = $("#snap-create");
+  btn.disabled = true;
+  try {
+    const name = $("#snap-name").value.trim();
+    const body = await api("/api/snapshots", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({name}),
+    });
+    $("#snap-name").value = "";
+    toast(`已创建快照：${body.snapshot.file_count} 个文件`);
+    await refreshSnapshots();
+  } catch (e) {
+    toast(e.message, false);
+  } finally {
+    btn.disabled = false;
+  }
+};
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) =>

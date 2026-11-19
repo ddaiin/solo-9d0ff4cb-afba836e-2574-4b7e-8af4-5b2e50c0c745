@@ -114,6 +114,64 @@ def delete_file(file_id: str):
     return {"deleted": file_id}
 
 
+# -- snapshots ----------------------------------------------------------
+@app.get("/api/snapshots")
+def list_snapshots():
+    return {"snapshots": volume.list_snapshots()}
+
+
+@app.post("/api/snapshots")
+async def create_snapshot(request: Request):
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 - empty or non-JSON body is allowed
+        body = {}
+    name = body.get("name") if isinstance(body, dict) else None
+    if name is not None and not isinstance(name, str):
+        raise HTTPException(status_code=400, detail="name must be a string")
+    return {"snapshot": volume.create_snapshot(name)}
+
+
+@app.get("/api/snapshots/{snapshot_id}")
+def get_snapshot(snapshot_id: str):
+    snap = volume.get_snapshot(snapshot_id)
+    if snap is None:
+        raise HTTPException(status_code=404, detail="snapshot not found")
+    return {"snapshot": snap, "files": volume.snapshot_items(snapshot_id)}
+
+
+@app.get("/api/snapshots/{snapshot_id}/files/{file_id}")
+def download_snapshot_file(snapshot_id: str, file_id: str):
+    try:
+        meta, fh = volume.open_snapshot_file(snapshot_id, file_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="file not in snapshot")
+
+    def iter_chunks():
+        try:
+            while chunk := fh.read(1024 * 1024):
+                yield chunk
+        finally:
+            fh.close()
+
+    disposition = (
+        f"attachment; filename*=UTF-8''{quote(meta['name'], safe='')}"
+    )
+    return StreamingResponse(
+        iter_chunks(),
+        media_type="application/octet-stream",
+        headers={"Content-Length": str(meta["size"]),
+                 "Content-Disposition": disposition},
+    )
+
+
+@app.delete("/api/snapshots/{snapshot_id}")
+def delete_snapshot(snapshot_id: str):
+    if not volume.delete_snapshot(snapshot_id):
+        raise HTTPException(status_code=404, detail="snapshot not found")
+    return {"deleted": snapshot_id}
+
+
 @app.post("/api/disks/{disk_index}/offline")
 def offline_disk(disk_index: int):
     try:

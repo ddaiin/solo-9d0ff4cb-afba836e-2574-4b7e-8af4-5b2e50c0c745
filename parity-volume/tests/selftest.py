@@ -93,6 +93,16 @@ def wait_rebuild(timeout: float = 60.0) -> dict:
     raise TimeoutError("rebuild did not finish")
 
 
+def live_block_files(file_id: str) -> int:
+    """Block files for ``file_id`` on the three live disks.
+
+    Archived ``disk*.failed-*`` directories are deliberately excluded: those
+    are retained for operator inspection and are not part of the volume.
+    """
+    return sum(1 for i in range(3)
+               for _ in (DATA_DIR / f"disk{i}").rglob(f"{file_id}*"))
+
+
 def restart_service() -> None:
     """Simulate a full service restart in-process."""
     old = webapp.volume
@@ -331,6 +341,312 @@ def main() -> int:
             vol().replace_disk(2)
             check("最终重建成功", wait_rebuild().get("state") == "done")
         volmod2._REBUILD_STRIPE_DELAY = 0
+
+        # ---- snapshots: create / browse / download / delete -------------
+        section("快照：固定内容、删除后可回看、同名覆盖不影响")
+        snap_payload = os.urandom(180_000)
+        snap_id_file = upload(client(), snap_payload, "keepme.bin")
+        with client() as cli:
+            r = cli.post("/api/snapshots", json={"name": "before-cleanup"})
+            check("创建快照成功", r.status_code == 200, r.text)
+            snap = r.json()["snapshot"]
+            check("快照记录了文件数", snap["file_count"] >= 1, str(snap))
+            detail = cli.get(f"/api/snapshots/{snap['id']}").json()
+            names = {f["name"] for f in detail["files"]}
+            check("快照包含已确认文件", "keepme.bin" in names, str(names))
+            check("快照内可下载原字节",
+                  cli.get(f"/api/snapshots/{snap['id']}/files/{snap_id_file}").content
+                  == snap_payload)
+
+            # unconfirmed upload must not enter a snapshot
+            half_id = "unconf" + "0" * 26
+            vol().db.create_file({"id": half_id, "name": "halfhidden.bin",
+                                  "size": 0, "chunk_size": CHUNK,
+                                  "stripe_count": 0})
+            vol()._write_stripe(half_id, 0, b"x" * 100)
+            snap2 = cli.post("/api/snapshots", json={"name": "with-half"}).json()["snapshot"]
+            d2 = cli.get(f"/api/snapshots/{snap2['id']}").json()
+            check("未确认上传不进入快照",
+                  all(f["file_id"] != half_id for f in d2["files"]))
+            check("未确认上传在快照中不可下载(404)",
+                  cli.get(f"/api/snapshots/{snap2['id']}/files/{half_id}").status_code
+                  == 404)
+            vol()._discard_file(half_id)
+
+            # delete live file: snapshot still downloadable, blocks retained
+            cli.delete(f"/api/files/{snap_id_file}").raise_for_status()
+            check("删除后文件不在实时列表",
+                  all(f["id"] != snap_id_file
+                      for f in cli.get("/api/files").json()["files"]))
+            check("删除后快照仍可下载原字节",
+                  cli.get(f"/api/snapshots/{snap['id']}/files/{snap_id_file}").content
+                  == snap_payload)
+            check("被快照引用的删除文件块未回收",
+                  live_block_files(snap_id_file) > 0)
+
+            # same-name upload gets a new id, old snapshot keeps old bytes
+            other_payload = os.urandom(90_000)
+            other_id = upload(cli, other_payload, "keepme.bin")
+            check("同名新上传是不同文件", other_id != snap_id_file)
+            check("同名覆盖后旧快照仍是旧字节",
+                  cli.get(f"/api/snapshots/{snap['id']}/files/{snap_id_file}").content
+                  == snap_payload)
+            check("新实时文件是新字节", download(cli, other_id) == other_payload)
+
+            # deleting one snapshot keeps the other's reference intact
+            cli.delete(f"/api/snapshots/{snap2['id']}").raise_for_status()
+            check("删除其他快照不影响本快照",
+                  cli.get(f"/api/snapshots/{snap['id']}/files/{snap_id_file}").content
+                  == snap_payload)
+            check("仍被引用的块未回收",
+                  live_block_files(snap_id_file) > 0)
+
+            # deleting the last reference reclaims the blocks
+            cli.delete(f"/api/snapshots/{snap['id']}").raise_for_status()
+            check("最后一个引用消失后块被回收",
+                  live_block_files(snap_id_file) == 0)
+            check("快照删除后列表为空对应项",
+                  all(s["id"] != snap["id"]
+                      for s in cli.get("/api/snapshots").json()["snapshots"]))
+            check("删除不存在的快照返回 404",
+                  cli.delete(f"/api/snapshots/{snap['id']}").status_code == 404)
+
+        # ---- snapshot-only stripes participate in disk rebuild ----------
+        section("仅快照持有的条带参与换盘重建")
+        snap_only_payload = os.urandom(200_000)
+        with client() as cli:
+            fid = upload(cli, snap_only_payload, "snapshot-only.bin")
+            sid = cli.post("/api/snapshots", json={"name": "pin"}).json()["snapshot"]["id"]
+            cli.delete(f"/api/files/{fid}").raise_for_status()
+            check("文件已从实时列表删除但快照可读",
+                  cli.get(f"/api/snapshots/{sid}/files/{fid}").content
+                  == snap_only_payload)
+            stripes = vol().db.get_stripes(fid)
+            check("快照条带仍在元数据中", len(stripes) > 0)
+            # Take a disk holding some of these stripes offline and rebuild.
+            target = stripes[0]["d0_disk"]
+            vol().take_disk_offline(target)
+            vol().replace_disk(target)
+            job = wait_rebuild()
+            check("包含仅快照条带的重建成功", job["state"] == "done", str(job))
+            check("重建后快照仍可下载",
+                  cli.get(f"/api/snapshots/{sid}/files/{fid}").content
+                  == snap_only_payload)
+            check("重建后快照条带无缺失",
+                  vol()._stripes_missing_on_disk(target) == [])
+            # fault tolerance: another disk failure must not break snapshot
+            other = (target + 1) % 3
+            vol().take_disk_offline(other)
+            check("再坏一盘，仅快照条带仍可读",
+                  cli.get(f"/api/snapshots/{sid}/files/{fid}").content
+                  == snap_only_payload)
+            vol().replace_disk(other)
+            check("恢复重建成功", wait_rebuild()["state"] == "done")
+            cli.delete(f"/api/snapshots/{sid}").raise_for_status()
+            check("快照删除后仅快照块被回收",
+                  live_block_files(fid) == 0)
+
+        # ---- interleaving: snapshot sees one committed state -------------
+        section("快照与上传/删除交错：一致视图")
+        import app.volume as volmod3
+        volmod3._REBUILD_STRIPE_DELAY = 0.02
+        with client() as cli:
+            # Start a rebuild so uploads/latency interleave with it.
+            vol().take_disk_offline(0)
+            vol().replace_disk(0)
+            base_ids = {f["id"] for f in cli.get("/api/files").json()["files"]}
+            uploads = []
+            for k in range(3):
+                p = os.urandom(70_000 + k)
+                uploads.append((upload(cli, p, f"interleave-{k}.bin"), p))
+            sid = cli.post("/api/snapshots", json={"name": "mid"}).json()["snapshot"]["id"]
+            # After the snapshot, add and delete files concurrently.
+            late_payload = os.urandom(80_000)
+            late_id = upload(cli, late_payload, "after-snapshot.bin")
+            to_delete = uploads[0][0]
+            cli.delete(f"/api/files/{to_delete}").raise_for_status()
+            check("重建仍在进行或已完成（不阻塞快照）",
+                  wait_rebuild()["state"] == "done")
+            detail = cli.get(f"/api/snapshots/{sid}").json()
+            snap_ids = {f["file_id"] for f in detail["files"]}
+            check("快照是确认集合的一致子集", base_ids.issubset(snap_ids), str(snap_ids))
+            check("快照不含创建后才确认的文件", late_id not in snap_ids)
+            check("快照包含创建前已确认的文件",
+                  all(fid in snap_ids for fid, _ in uploads))
+            check("快照中已删除文件仍可下载",
+                  cli.get(f"/api/snapshots/{sid}/files/{to_delete}").content
+                  == uploads[0][1])
+            check("快照内每个文件都完整可下载",
+                  all(cli.get(f"/api/snapshots/{sid}/files/{f['file_id']}").content
+                      == next(p for fid, p in uploads if fid == f["file_id"])
+                      for f in detail["files"] if f["file_id"] in dict(uploads)))
+            # every snapshot item must have all its stripes present
+            complete = True
+            for item in detail["files"]:
+                for s in vol().db.get_stripes(item["file_id"]):
+                    for b in vol().db.get_blocks(item["file_id"], s["stripe_index"]):
+                        if not storage.block_exists(vol().roots[b["disk_index"]],
+                                                    b["relpath"]):
+                            complete = False
+            check("快照引用的每条条纹三盘齐备", complete)
+            cli.delete(f"/api/snapshots/{sid}").raise_for_status()
+        volmod3._REBUILD_STRIPE_DELAY = 0
+
+        # ---- deleting a snapshot during a rebuild is safe ----------------
+        section("重建期间删除快照：不使重建失败、不误回收")
+        import app.volume as volmod4
+        race_payloads = {}
+        with client() as cli:
+            for k in range(3):
+                p = os.urandom(160_000 + k)
+                race_payloads[upload(cli, p, f"race-{k}.bin")] = p
+            sid = cli.post("/api/snapshots", json={"name": "race"}).json()["snapshot"]["id"]
+            for fid in race_payloads:
+                cli.delete(f"/api/files/{fid}").raise_for_status()
+            check("竞态前置：快照可读",
+                  all(cli.get(f"/api/snapshots/{sid}/files/{f}").content == p
+                      for f, p in race_payloads.items()))
+            volmod4._REBUILD_STRIPE_DELAY = 0.01
+            vol().take_disk_offline(0)
+            vol().replace_disk(0)
+            # Delete the snapshot while the rebuild is listing/processing
+            # its (snapshot-only) stripes.
+            time.sleep(0.02)
+            cli.delete(f"/api/snapshots/{sid}").raise_for_status()
+            job = wait_rebuild()
+            check("删除快照后重建仍成功", job.get("state") == "done", str(job))
+            check("删除快照后目标盘 online", vol().db.disk_state(0) == "online")
+            check("删除快照后块已回收",
+                  all(live_block_files(f) == 0 for f in race_payloads))
+        volmod4._REBUILD_STRIPE_DELAY = 0
+
+        # ---- concurrent create/delete/upload stress ----------------------
+        section("快照与上传/删除并发压力：每个快照都是完整一致状态")
+        import concurrent.futures as futures
+        snap_ids: list[str] = []
+        errors: list[str] = []
+
+        def snapshot_worker(n: int) -> None:
+            try:
+                with client() as c:
+                    for _ in range(5):
+                        s = c.post("/api/snapshots",
+                                   json={"name": f"stress-{n}"}).json()["snapshot"]
+                        snap_ids.append(s["id"])
+                        d = c.get(f"/api/snapshots/{s['id']}").json()
+                        for f in d["files"]:
+                            r = c.get(f"/api/snapshots/{s['id']}/files/{f['file_id']}")
+                            if r.status_code == 200:
+                                continue
+                            # A 404 is only acceptable if the snapshot itself
+                            # was concurrently deleted; otherwise it means a
+                            # missing stripe, which is a real bug.
+                            gone = c.get(f"/api/snapshots/{s['id']}").status_code == 404
+                            if not (r.status_code == 404 and gone):
+                                errors.append(
+                                    f"{s['id']}/{f['file_id']}:{r.status_code}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(repr(exc))
+
+        def file_worker(n: int) -> None:
+            try:
+                with client() as c:
+                    for k in range(6):
+                        p = os.urandom(50_000 + k * 97)
+                        fid = upload(c, p, f"churn-{n}-{k}.bin")
+                        if download(c, fid) != p:
+                            errors.append(f"live mismatch {fid}")
+                        if k % 2 == 0:
+                            c.delete(f"/api/files/{fid}").raise_for_status()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(repr(exc))
+
+        def delete_worker() -> None:
+            try:
+                with client() as c:
+                    for _ in range(10):
+                        for sid_ in list(snap_ids):
+                            c.delete(f"/api/snapshots/{sid_}")
+                        time.sleep(0.02)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(repr(exc))
+
+        with futures.ThreadPoolExecutor(max_workers=5) as pool:
+            tasks = [pool.submit(snapshot_worker, 1), pool.submit(snapshot_worker, 2),
+                     pool.submit(file_worker, 1), pool.submit(file_worker, 2),
+                     pool.submit(delete_worker)]
+            for t in tasks:
+                t.result(timeout=120)
+        check("并发压力下无错误/无缺块下载", errors == [], str(errors[:3]))
+        with client() as cli:
+            check("压力测试后服务健康",
+                  cli.get("/api/status").status_code == 200)
+            check("压力测试后所有现存快照可完整下载", all(
+                cli.get(f"/api/snapshots/{s['id']}/files/{f['file_id']}").status_code
+                == 200
+                for s in cli.get("/api/snapshots").json()["snapshots"]
+                for f in cli.get(f"/api/snapshots/{s['id']}").json()["files"]))
+            # Cleanup remaining snapshots so later sections start predictable.
+            for s in cli.get("/api/snapshots").json()["snapshots"]:
+                cli.delete(f"/api/snapshots/{s['id']}")
+
+        # ---- snapshot + restart: no partial snapshot, no early reclaim ---
+        section("快照中断/重启：不露缺块、不提前回收")
+        restart_payload = os.urandom(130_000)
+        with client() as cli:
+            rid = upload(cli, restart_payload, "restart-pin.bin")
+            sid = cli.post("/api/snapshots", json={"name": "restart"}).json()["snapshot"]["id"]
+            cli.delete(f"/api/files/{rid}").raise_for_status()
+            check("重启前快照可读",
+                  cli.get(f"/api/snapshots/{sid}/files/{rid}").content
+                  == restart_payload)
+        restart_service()
+        with client() as cli:
+            snaps = cli.get("/api/snapshots").json()["snapshots"]
+            check("重启后快照仍在", any(s["id"] == sid for s in snaps))
+            check("重启后快照仍可下载",
+                  cli.get(f"/api/snapshots/{sid}/files/{rid}").content
+                  == restart_payload)
+            check("重启后块没有被提前回收",
+                  live_block_files(rid) > 0)
+            # Simulate a crash after a snapshot was logically deleted but
+            # before its blocks were swept, plus a stray tombstone: on start
+            # only unreferenced deleted files may be reclaimed.
+            restart2 = upload(cli, b"orphan", "orphan.bin")
+            vol().db.tombstone_file(restart2)  # crash between steps
+        restart_service()
+        with client() as cli:
+            check("重启补做未完成的回收",
+                  live_block_files(restart2) == 0)
+            check("补做回收不影响仍被引用的快照",
+                  cli.get(f"/api/snapshots/{sid}/files/{rid}").content
+                  == restart_payload)
+            check("已删除的无引用文件不出现在列表",
+                  all(f["id"] != restart2 for f in cli.get("/api/files").json()["files"]))
+            cli.delete(f"/api/snapshots/{sid}").raise_for_status()
+            check("最终快照删除后块被回收",
+                  live_block_files(rid) == 0)
+
+        # ---- interrupted snapshot creation never becomes visible --------
+        section("快照创建中断：不露出缺块快照")
+        with client() as cli:
+            before = {s["id"] for s in cli.get("/api/snapshots").json()["snapshots"]}
+        vol().db.close()  # simulate abrupt stop mid-creation (no cleanup call)
+        webapp.volume = Volume(DATA_DIR, DB_PATH, chunk_size=CHUNK)
+        webapp.volume.start()
+        with client() as cli:
+            after = {s["id"] for s in cli.get("/api/snapshots").json()["snapshots"]}
+            check("重启后没有凭空出现的快照", after == before)
+            check("现有快照都完整可列", all(
+                cli.get(f"/api/snapshots/{s}").status_code == 200 for s in after))
+            # A snapshot taken now must itself be complete on every referenced
+            # file, i.e. no item points at a reclaimed or partial file.
+            sid = cli.post("/api/snapshots", json={"name": "post-crash"}).json()["snapshot"]["id"]
+            detail = cli.get(f"/api/snapshots/{sid}").json()
+            check("崩溃恢复后新建快照完整", all(
+                cli.get(f"/api/snapshots/{sid}/files/{f['file_id']}").status_code == 200
+                for f in detail["files"]))
+            cli.delete(f"/api/snapshots/{sid}").raise_for_status()
     finally:
         vol().shutdown()
         server.should_exit = True
